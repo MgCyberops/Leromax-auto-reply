@@ -1,5 +1,6 @@
 
 import asyncio
+import logging
 import os
 import time
 
@@ -7,6 +8,8 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import Message
 
 TOKEN = os.environ["BOT_TOKEN"]
+# Telegram user ID of the only account the bot works for.
+OWNER_ID = int(os.environ["OWNER_ID"])
 
 dp = Dispatcher()
 
@@ -21,10 +24,26 @@ COOLDOWN_SECONDS = 6 * 60 * 60
 # Kept in memory, so it starts empty after a restart.
 last_reply_at: dict[tuple[str, int], float] = {}
 
+# business_connection_id -> user ID of the account that made the connection.
+connection_owners: dict[str, int] = {}
+
+
+async def is_owner_connection(connection_id: str, bot: Bot) -> bool:
+    if connection_id not in connection_owners:
+        # If this lookup fails it raises, so nothing is sent.
+        connection = await bot.get_business_connection(connection_id)
+        connection_owners[connection_id] = connection.user.id
+        if connection.user.id != OWNER_ID:
+            logging.warning("Ignoring a business connection from another account")
+    return connection_owners[connection_id] == OWNER_ID
+
 
 @dp.business_message()
 async def auto_reply(message: Message, bot: Bot):
     if not message.business_connection_id:
+        return
+
+    if not await is_owner_connection(message.business_connection_id, bot):
         return
 
     if message.from_user and message.from_user.is_bot:

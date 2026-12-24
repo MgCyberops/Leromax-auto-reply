@@ -1,0 +1,123 @@
+"""Run with: python -m unittest"""
+import os
+import subprocess
+import sys
+import time
+import unittest
+
+os.environ["BOT_TOKEN"] = "1:test"
+os.environ["OWNER_ID"] = "999"
+
+from aiogram import Bot
+from aiogram.client.session.base import BaseSession
+from aiogram.methods import GetBusinessConnection, SendMessage
+from aiogram.types import BusinessConnection, Update, User
+
+import main
+
+OWNER, STRANGER, CUSTOMER = 999, 555, 100
+
+
+class FakeSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.accounts = {"mine": OWNER, "theirs": STRANGER}
+        self.sent = []
+        self.lookups = 0
+        self.fail_lookup = False
+
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, GetBusinessConnection):
+            self.lookups += 1
+            if self.fail_lookup:
+                raise RuntimeError("lookup failed")
+            user_id = self.accounts[method.business_connection_id]
+            return BusinessConnection(
+                id=method.business_connection_id,
+                user=User(id=user_id, is_bot=False, first_name="a"),
+                user_chat_id=user_id,
+                date=int(time.time()),
+                is_enabled=True,
+            )
+        assert isinstance(method, SendMessage)
+        self.sent.append(method)
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, *args, **kwargs):
+        yield b""
+
+
+class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        main.last_reply_at.clear()
+        main.connection_owners.clear()
+        self.session = FakeSession()
+        self.bot = Bot("1:test", session=self.session)
+
+    async def receive(self, connection, sender=CUSTOMER, chat=CUSTOMER):
+        await main.dp.feed_update(self.bot, Update.model_validate({
+            "update_id": 1,
+            "business_message": {
+                "message_id": 1,
+                "date": int(time.time()),
+                "business_connection_id": connection,
+                "chat": {"id": chat, "type": "private"},
+                "from": {"id": sender, "is_bot": False, "first_name": "a"},
+                "text": "hi",
+            },
+        }))
+
+    async def test_replies_for_owner_connection(self):
+        await self.receive("mine")
+        self.assertEqual(
+            [(m.business_connection_id, m.chat_id) for m in self.session.sent],
+            [("mine", CUSTOMER)],
+        )
+
+    async def test_rejects_other_accounts(self):
+        await self.receive("theirs")
+        await self.receive("theirs", sender=STRANGER)
+        self.assertEqual(self.session.sent, [])
+        self.assertEqual(main.last_reply_at, {})
+
+    async def test_owner_messaging_a_strangers_account_is_rejected(self):
+        await self.receive("theirs", sender=OWNER, chat=OWNER)
+        self.assertEqual(self.session.sent, [])
+
+    async def test_failed_lookup_sends_nothing_and_is_retried(self):
+        self.session.fail_lookup = True
+        with self.assertRaises(RuntimeError):
+            await self.receive("mine")
+        self.assertEqual(self.session.sent, [])
+        self.session.fail_lookup = False
+        await self.receive("mine")
+        self.assertEqual(len(self.session.sent), 1)
+
+    async def test_looks_up_each_connection_once(self):
+        for connection in ("mine", "mine", "theirs", "theirs"):
+            await self.receive(connection)
+        self.assertEqual(self.session.lookups, 2)
+
+    async def test_manual_reply_starts_cooldown_for_that_customer_only(self):
+        await self.receive("mine", sender=OWNER)
+        await self.receive("mine")
+        self.assertEqual(self.session.sent, [])
+        await self.receive("mine", sender=200, chat=200)
+        self.assertEqual(len(self.session.sent), 1)
+
+
+class ConfigurationTest(unittest.TestCase):
+    def test_does_not_start_without_owner_id(self):
+        env = {k: v for k, v in os.environ.items() if k != "OWNER_ID"}
+        result = subprocess.run(
+            [sys.executable, "-c", "import main"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OWNER_ID", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
