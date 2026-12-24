@@ -26,15 +26,18 @@ last_reply_at: dict[tuple[str, int], float] = {}
 
 # business_connection_id -> user ID of the account that made the connection.
 connection_owners: dict[str, int] = {}
+# Messages pass through one at a time, so they stay in the order received.
+lookup_lock = asyncio.Lock()
 
 
 async def is_owner_connection(connection_id: str, bot: Bot) -> bool:
-    if connection_id not in connection_owners:
-        # If this lookup fails it raises, so nothing is sent.
-        connection = await bot.get_business_connection(connection_id)
-        connection_owners[connection_id] = connection.user.id
-        if connection.user.id != OWNER_ID:
-            logging.warning("Ignoring a business connection from another account")
+    async with lookup_lock:
+        if connection_id not in connection_owners:
+            # If this lookup fails it raises, so nothing is sent.
+            connection = await bot.get_business_connection(connection_id)
+            connection_owners[connection_id] = connection.user.id
+            if connection.user.id != OWNER_ID:
+                logging.warning("Ignoring a business connection from another account")
     return connection_owners[connection_id] == OWNER_ID
 
 

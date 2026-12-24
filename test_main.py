@@ -1,4 +1,5 @@
 """Run with: python -m unittest"""
+import asyncio
 import os
 import subprocess
 import sys
@@ -25,10 +26,13 @@ class FakeSession(BaseSession):
         self.sent = []
         self.lookups = 0
         self.fail_lookup = False
+        self.lookup_delays = []
 
     async def make_request(self, bot, method, timeout=None):
         if isinstance(method, GetBusinessConnection):
             self.lookups += 1
+            if self.lookup_delays:
+                await asyncio.sleep(self.lookup_delays.pop(0))
             if self.fail_lookup:
                 raise RuntimeError("lookup failed")
             user_id = self.accounts[method.business_connection_id]
@@ -53,6 +57,7 @@ class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         main.last_reply_at.clear()
         main.connection_owners.clear()
+        main.lookup_lock = asyncio.Lock()
         self.session = FakeSession()
         self.bot = Bot("1:test", session=self.session)
 
@@ -99,6 +104,15 @@ class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
         for connection in ("mine", "mine", "theirs", "theirs"):
             await self.receive(connection)
         self.assertEqual(self.session.lookups, 2)
+
+    async def test_slow_first_lookup_keeps_messages_in_order(self):
+        # Queued after a restart: your reply, then the customer's message.
+        self.session.lookup_delays = [0.05]
+        await asyncio.gather(
+            self.receive("mine", sender=OWNER),
+            self.receive("mine"),
+        )
+        self.assertEqual(self.session.sent, [])
 
     async def test_manual_reply_starts_cooldown_for_that_customer_only(self):
         await self.receive("mine", sender=OWNER)
