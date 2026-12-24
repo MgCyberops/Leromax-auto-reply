@@ -14,10 +14,10 @@ AUTO_REPLY = """အခုဟာက auto reply ပါဗျ ❤️
 
 ကျွန်တော်တက်လာရင် စာအကုန်ပြန်ပေးပါ့မယ် ❤️"""
 
-# Minimum time between two auto replies in the same chat.
+# No auto reply in a chat for this long after an auto reply or your own reply.
 COOLDOWN_SECONDS = 6 * 60 * 60
 
-# (business_connection_id, chat_id) -> time of the last auto reply.
+# (business_connection_id, chat_id) -> time the cooldown started.
 # Kept in memory, so it starts empty after a restart.
 last_reply_at: dict[tuple[str, int], float] = {}
 
@@ -32,11 +32,19 @@ async def auto_reply(message: Message, bot: Bot):
 
     # A business chat is private, so its ID is the customer's user ID.
     # Messages you send there have your user ID as the sender instead.
-    if not message.from_user or message.from_user.id != message.chat.id:
+    if not message.from_user:
         return
 
     key = (message.business_connection_id, message.chat.id)
     now = time.monotonic()
+
+    if message.from_user.id != message.chat.id:
+        # Only a reply you send yourself starts the cooldown, not one from
+        # this bot, an away or greeting message, or a scheduled message.
+        if not message.sender_business_bot and not message.is_from_offline:
+            last_reply_at[key] = now
+        return
+
     previous = last_reply_at.get(key)
     if previous is not None and now - previous < COOLDOWN_SECONDS:
         return
@@ -50,7 +58,9 @@ async def auto_reply(message: Message, bot: Bot):
             business_connection_id=message.business_connection_id
         )
     except Exception:
-        last_reply_at.pop(key, None)
+        # Keep the cooldown if you replied while this was sending.
+        if last_reply_at.get(key) == now:
+            del last_reply_at[key]
         raise
 
 
