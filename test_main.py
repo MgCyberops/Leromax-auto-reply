@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ["BOT_TOKEN"] = "1:test"
 os.environ["OWNER_ID"] = "999"
@@ -12,7 +13,7 @@ os.environ["OWNER_ID"] = "999"
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import GetBusinessConnection, SendMessage
-from aiogram.types import BusinessConnection, Update, User
+from aiogram.types import BusinessBotRights, BusinessConnection, Update, User
 
 import main
 
@@ -27,6 +28,8 @@ class FakeSession(BaseSession):
         self.lookups = 0
         self.fail_lookup = False
         self.lookup_delays = []
+        self.is_enabled = True
+        self.rights = BusinessBotRights(can_reply=True)
 
     async def make_request(self, bot, method, timeout=None):
         if isinstance(method, GetBusinessConnection):
@@ -41,7 +44,8 @@ class FakeSession(BaseSession):
                 user=User(id=user_id, is_bot=False, first_name="a"),
                 user_chat_id=user_id,
                 date=int(time.time()),
-                is_enabled=True,
+                is_enabled=self.is_enabled,
+                rights=self.rights,
             )
         assert isinstance(method, SendMessage)
         self.sent.append(method)
@@ -56,12 +60,12 @@ class FakeSession(BaseSession):
 class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         main.last_reply_at.clear()
-        main.connection_owners.clear()
-        main.lookup_lock = asyncio.Lock()
+        main.connections.clear()
+        main.connection_lock = asyncio.Lock()
         self.session = FakeSession()
         self.bot = Bot("1:test", session=self.session)
 
-    async def receive(self, connection, sender=CUSTOMER, chat=CUSTOMER):
+    async def receive(self, connection, sender=CUSTOMER, chat=CUSTOMER, **extra):
         await main.dp.feed_update(self.bot, Update.model_validate({
             "update_id": 1,
             "business_message": {
@@ -71,6 +75,7 @@ class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
                 "chat": {"id": chat, "type": "private"},
                 "from": {"id": sender, "is_bot": False, "first_name": "a"},
                 "text": "hi",
+                **extra,
             },
         }))
 
@@ -119,6 +124,73 @@ class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
         await self.receive("mine")
         self.assertEqual(self.session.sent, [])
         await self.receive("mine", sender=200, chat=200)
+        self.assertEqual(len(self.session.sent), 1)
+
+
+    async def change_connection(self, is_enabled=True, rights=None, user_id=OWNER):
+        await main.dp.feed_update(self.bot, Update.model_validate({
+            "update_id": 2,
+            "business_connection": {
+                "id": "mine",
+                "user": {"id": user_id, "is_bot": False, "first_name": "a"},
+                "user_chat_id": user_id,
+                "date": int(time.time()),
+                "is_enabled": is_enabled,
+                "rights": rights,
+            },
+        }))
+
+    async def test_rejects_connection_without_permission_to_reply(self):
+        cases = {
+            "inactive": (False, BusinessBotRights(can_reply=True)),
+            "no rights": (True, None),
+            "can_reply missing": (True, BusinessBotRights()),
+            "can_reply false": (True, BusinessBotRights(can_reply=False)),
+        }
+        for name, (is_enabled, rights) in cases.items():
+            with self.subTest(name):
+                main.connections.clear()
+                self.session.is_enabled = is_enabled
+                self.session.rights = rights
+                await self.receive("mine")
+                self.assertEqual(self.session.sent, [])
+                self.assertEqual(main.last_reply_at, {})
+
+    async def test_follows_permission_changes(self):
+        await self.change_connection(rights={"can_reply": False})
+        await self.receive("mine")
+        self.assertEqual(self.session.sent, [])
+        await self.change_connection(rights={"can_reply": True})
+        await self.receive("mine")
+        self.assertEqual(len(self.session.sent), 1)
+        await self.change_connection(is_enabled=False, rights={"can_reply": True})
+        await self.receive("mine", sender=200, chat=200)
+        self.assertEqual(len(self.session.sent), 1)
+
+    async def test_connection_update_from_another_account_is_rejected(self):
+        await self.change_connection(rights={"can_reply": True}, user_id=STRANGER)
+        await self.receive("mine")
+        self.assertEqual(self.session.sent, [])
+
+    async def test_manual_reply_cooldown_lasts_six_hours_and_restarts(self):
+        with patch("main.time.monotonic") as clock:
+            clock.return_value = 1000
+            await self.receive("mine", sender=OWNER)
+            clock.return_value = 1000 + 20000
+            await self.receive("mine", sender=OWNER)
+            clock.return_value = 1000 + 20000 + 21599
+            await self.receive("mine")
+            self.assertEqual(self.session.sent, [])
+            clock.return_value += 1
+            await self.receive("mine")
+            self.assertEqual(len(self.session.sent), 1)
+
+    async def test_automated_owner_messages_do_not_start_cooldown(self):
+        await self.receive("mine", sender=OWNER, is_from_offline=True)
+        await self.receive("mine", sender=OWNER, sender_business_bot={
+            "id": 1, "is_bot": True, "first_name": "b",
+        })
+        await self.receive("mine")
         self.assertEqual(len(self.session.sent), 1)
 
 
