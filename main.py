@@ -26,7 +26,7 @@ last_reply_at: dict[tuple[str, int], float] = {}
 
 # business_connection_id -> latest known state of that connection.
 connections: dict[str, BusinessConnection] = {}
-# Updates pass through one at a time, so they stay in the order received.
+# Lookups and changes happen one at a time, in the order received.
 connection_lock = asyncio.Lock()
 
 
@@ -64,31 +64,30 @@ async def auto_reply(message: Message, bot: Bot):
     if not message.business_connection_id:
         return
 
-    connection = await get_connection(message.business_connection_id, bot)
-    if connection.user.id != OWNER_ID:
-        return
-
-    if message.from_user and message.from_user.is_bot:
-        return
-
-    # A business chat is private, so its ID is the customer's user ID.
-    # Messages you send there have your user ID as the sender instead.
-    if not message.from_user:
+    if not message.from_user or message.from_user.is_bot:
         return
 
     key = (message.business_connection_id, message.chat.id)
-    now = time.monotonic()
 
+    # A business chat is private, so its ID is the customer's user ID.
+    # Any other sender is not a customer, so never gets a reply.
     if message.from_user.id != message.chat.id:
         # Only a reply you send yourself starts the cooldown, not one from
         # this bot, an away or greeting message, or a scheduled message.
-        if not message.sender_business_bot and not message.is_from_offline:
-            last_reply_at[key] = now
+        # This needs no lookup, so a failed one cannot lose your reply.
+        if (
+            message.from_user.id == OWNER_ID
+            and not message.sender_business_bot
+            and not message.is_from_offline
+        ):
+            last_reply_at[key] = time.monotonic()
         return
 
-    if not can_send_reply(connection):
+    connection = await get_connection(message.business_connection_id, bot)
+    if connection.user.id != OWNER_ID or not can_send_reply(connection):
         return
 
+    now = time.monotonic()
     previous = last_reply_at.get(key)
     if previous is not None and now - previous < COOLDOWN_SECONDS:
         return

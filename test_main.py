@@ -127,6 +127,26 @@ class OwnerRestrictionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.session.sent), 1)
 
 
+    async def test_manual_reply_counts_even_if_lookups_fail(self):
+        self.session.fail_lookup = True
+        try:
+            await self.receive("mine", sender=OWNER)
+        except RuntimeError:
+            pass
+        self.session.fail_lookup = False
+        await self.receive("mine")
+        self.assertEqual(self.session.sent, [])
+
+    async def test_revocation_during_a_lookup_wins(self):
+        self.session.lookup_delays = [0.05]
+        await asyncio.gather(
+            self.receive("mine", sender=200, chat=200),
+            self.change_connection(rights={"can_reply": False}),
+        )
+        self.session.sent.clear()
+        await self.receive("mine")
+        self.assertEqual(self.session.sent, [])
+
     async def change_connection(self, is_enabled=True, rights=None, user_id=OWNER):
         await main.dp.feed_update(self.bot, Update.model_validate({
             "update_id": 2,
